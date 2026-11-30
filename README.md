@@ -1,104 +1,211 @@
 # xPos
 
-xPos is an Android point-of-sale app for accepting USDT on Bitcoin through the UTEXO Lightning Service Provider (LSP). It targets the Sunmi V2 handheld terminal.
+xPos is a native Android point-of-sale client written in Kotlin for accepting RGB stablecoins on Bitcoin over Lightning and on-chain RGB. It targets handheld Android POS terminals with integrated thermal printers and connects over HTTP/HTTPS to a configured `rgb-lightning-node` and LSP bridge (compatible with the UTEXO LSP API).
 
-## Target hardware
+Development starts on Bitcoin `regtest` using a test RGB asset (`USDx`) and switches to `mainnet` `USDT` through configuration without code changes.
 
-| Spec | Sunmi V2 |
+## Target platform and reference test device
+
+xPos targets commercial Android POS handhelds with built-in 58mm or 80mm thermal printers (32-bit `armeabi-v7a` and 64-bit `arm64-v8a`, Android 7.1+ / API 25+, with or without Google Play Services). Hardware access stays behind pluggable interfaces so additional vendor printer SDKs or generic ESC/POS transports can be added without touching payment or UI code.
+
+A Sunmi V2 serves as the low-end reference hardware for development and on-device testing:
+
+| Spec | Reference test device (Sunmi V2) |
 | --- | --- |
-| Android version | 7.1.1 (API 25) |
+| Android OS | 7.1.1 (API 25) |
 | CPU ABI | `armeabi-v7a` (32-bit ARM) |
-| Memory | ~900 MB RAM |
+| Memory | ~900 MB RAM (~370 MB available) |
 | Display | 720x1440 (320 dpi, portrait) |
 | Printer | Built-in 58mm thermal (`woyou.aidlservice.jiuiv5`), 384 dots wide, manual tear-off |
+| Scanner | Built-in QR scanner service (`com.sunmi.sunmiqrcodescanner`) + camera |
 | Google Play Services | Not installed |
 
-The Sunmi V2 has 900 MB of RAM and a 32-bit ARM CPU, which leaves too little memory for an embedded `rgb-lightning-node` on the terminal. xPos runs as a native Kotlin client over HTTP/HTTPS against a configured `rgb-lightning-node` and `utexo-lsp` instance, with a local Demo mode for offline testing.
+Building against this baseline (`minSdk = 25`, `compileSdk = 34`, `targetSdk = 34`, shipping `armeabi-v7a` and `arm64-v8a`, no Play Services) keeps the app compatible with older entry-level POS devices as well as newer terminals. Because 900 MB of RAM and 32-bit ARM leave too little headroom for an embedded Rust Lightning node, xPos runs as a thin HTTP/HTTPS client against a remote `rgb-lightning-node` and LSP instance.
 
-## Capabilities
+## Development phases
 
-- Direct USDT amount entry on a portrait numeric keypad using integer base units (6 decimals by default, or the precision returned by the node), with no fiat conversion.
-- Primary checkout over Lightning and RGB via `utexo-lsp` and `rgb-lightning-node`, plus a switch to on-chain RGB USDT invoices when Lightning is unavailable or inbound liquidity is insufficient.
-- Local Demo mode that generates scannable test QR codes and exposes manual controls to simulate payment confirmation or expiry on the terminal.
-- Automatic or manual 58mm receipt printing via `com.sunmi:printerlibrary`, formatted at 32 characters per line with a verification QR code and paper feed for manual tear-off (Sunmi V2 has no auto-cutter).
-- Local Room (SQLite) transaction history with daily USDT totals, payment status tracking, and receipt reprinting.
-- PIN-protected merchant settings (default `1234`, stored as a salted SHA-256 hash) for LSP and node endpoints, bearer tokens, USDT asset ID, expiry window, and printer preferences.
-- QR configuration import using the built-in Sunmi scanner (`com.sunmi.sunmiqrcodescanner`) with an offline ZXing Camera API1 fallback so no Google Play Services are required.
+### Phase 1: Android POS client and Demo mode
+- Build the Kotlin / Jetpack Compose app targeting `minSdk = 25` (`armeabi-v7a` and `arm64-v8a`).
+- Implement `AssetAmount` integer arithmetic, `NetworkProfile` guards, Room transaction storage, encrypted settings with PIN protection, pluggable 58mm thermal receipt printing (starting with the Sunmi AIDL driver plus generic ESC/POS and no-printer fallback), and offline QR configuration scanning.
+- Ship both `MockPaymentGateway` (local Demo mode with manual settlement and expiry triggers) and `LivePaymentGateway` (`rgb-lightning-node` + LSP REST clients).
+- Verify HTTP contracts and domain logic with JVM unit tests (`MockWebServer`), then compile and install the debug APK on the connected test device over USB ADB.
 
-## Network support and UTEXO status
+### Phase 2: Local regtest stack with `USDx`
+- Add `infra/regtest/` with Docker Compose (`bitcoind` regtest, `electrs`, `rgb-proxy`, merchant `rgb-lightning-node`, payer/LSP node, and a bootstrap script that issues `USDx` and opens an RGB Lightning channel to the merchant node).
+- Forward the merchant node port to the test terminal with `adb reverse tcp:3001 tcp:3001`.
+- Validate real `USDx` Lightning invoices (`lnbcrt...`), live settlement polling, on-chain RGB fallback transfers, and physical 58mm receipts end to end.
 
-In current UTEXO releases, RGB-over-Lightning on `rgb-lightning-node` and `utexo-lsp` runs on test networks (`regtest`, `testnet`, `signet`). On Bitcoin `mainnet`, `rgb-lightning-node` rejects Lightning routes with HTTP 403 and supports on-chain RGB transfers only. When Lightning is unavailable or inbound USDT capacity is lower than the requested amount, xPos lets the cashier switch to an on-chain RGB invoice.
+### Phase 3: Mainnet `USDT` cutover
+- Switch the terminal to the `MAINNET` profile via Settings or QR config import with production HTTPS endpoints, bearer tokens, and the official pinned `USDT` asset ID.
+- On-chain RGB `USDT` works immediately on mainnet; Lightning checkout activates as soon as the production LSP enables mainnet Lightning routing.
 
-## Backend HTTP contracts
+## Architecture and repository layout
 
-`rgb-lightning-node` endpoints used by xPos:
+```text
+xpos/
+├── app/
+│   └── src/
+│       ├── main/
+│       │   ├── AndroidManifest.xml
+│       │   ├── res/xml/network_security_config.xml
+│       │   └── java/com/xpos/app/
+│       │       ├── XposApp.kt                     # Manual DI container, printer lifecycle
+│       │       ├── MainActivity.kt                # Portrait single-activity Compose host
+│       │       ├── domain/model/
+│       │       │   ├── AssetAmount.kt             # Exact integer base-unit amount logic
+│       │       │   ├── NetworkProfile.kt          # REGTEST, SIGNET, TESTNET, MAINNET rules
+│       │       │   └── PaymentModels.kt           # Channels, statuses, invoices, node status
+│       │       ├── data/
+│       │       │   ├── remote/
+│       │       │   │   ├── RlnRestClient.kt       # rgb-lightning-node typed HTTP client
+│       │       │   │   └── LspRestClient.kt       # LSP discovery and bridge HTTP client
+│       │       │   ├── gateway/
+│       │       │   │   ├── PaymentGateway.kt
+│       │       │   │   ├── LivePaymentGateway.kt
+│       │       │   │   └── MockPaymentGateway.kt
+│       │       │   ├── local/
+│       │       │   │   ├── XposDatabase.kt
+│       │       │   │   ├── PaymentEntity.kt
+│       │       │   │   └── PaymentDao.kt
+│       │       │   └── settings/
+│       │       │       ├── PosConfig.kt
+│       │       │       ├── SettingsStore.kt       # Encrypted preferences + salted PIN hash
+│       │       │       └── QrConfigParser.kt      # JSON and xpos-config:// parser
+│       │       ├── hardware/
+│       │       │   ├── printer/
+│       │       │   │   ├── ReceiptPrinter.kt      # Vendor-neutral printer interface & formatter
+│       │       │   │   ├── PrinterRegistry.kt     # Runtime driver detection & selection
+│       │       │   │   ├── SunmiPrinterDriver.kt  # AIDL driver (woyou.aidlservice.jiuiv5)
+│       │       │   │   ├── EscPosPrinterDriver.kt # Generic Bluetooth / serial ESC/POS driver
+│       │       │   │   └── NoOpPrinterDriver.kt   # Fallback for terminals without printer
+│       │       │   ├── QrScannerLauncher.kt       # Vendor scanner intent + ZXing Camera fallback
+│       │       │   └── FeedbackController.kt      # Confirmation beep and vibration
+│       │       └── ui/
+│       │           ├── theme/Theme.kt
+│       │           ├── keypad/                    # Direct asset keypad and channel selector
+│       │           ├── payment/                   # QR checkout, countdown, status polling
+│       │           ├── history/                   # Ledger filtered by active network, reprint
+│       │           └── settings/                  # PIN lock, node config, printer & diagnostics
+│       └── test/java/com/xpos/app/                # JVM unit tests and MockWebServer suites
+└── infra/
+    └── regtest/                                   # Phase 2 local regtest Docker stack (USDx)
+```
 
-- `GET /nodeinfo` reads the node pubkey, usable channel count, and `rgb_htlc_min_msat`.
-- `POST /listassets` resolves the USDT `asset_id` and `precision` from the configured ticker when no asset ID is pinned.
-- `POST /assetbalance` reads `offchain_inbound` and `settled` balances.
-- `POST /connectpeer` connects to the LSP peer discovered through `utexo-lsp`.
-- `POST /lninvoice` and `POST /decodelninvoice` create BOLT11 RGB invoices and verify `payment_hash` and `asset_amount`.
-- `POST /invoicestatus` and `GET /listpayments` poll Lightning settlement.
-- `POST /rgbinvoice`, `POST /refreshtransfers`, and `POST /listtransfers` issue on-chain RGB invoices and watch for settlement against a baseline snapshot of existing transfer IDs.
+Dependencies stay minimal to fit constrained Android 7.1 terminals: Jetpack Compose Material 3, OkHttp 4.12, `kotlinx-serialization-json` (zero reflection), Room 2.6 with KSP, ZXing Core 3.5.3, `zxing-android-embedded` 4.3.0, `com.sunmi:printerlibrary`, and `androidx.security:security-crypto`.
 
-`utexo-lsp` endpoints used by xPos:
+## Domain model and network profiles
 
-- `GET /health` checks service availability.
-- `GET /get_info` discovers LSP peer info, supported assets, and channel limits.
-- `POST /lightning_receive` handles the optional LSP bridge receive flow.
+Amounts are stored as 64-bit integer `baseUnits` paired with `precision` (default `6`, or the precision returned by `/listassets`) and `ticker` (`USDx` on regtest, `USDT` on mainnet). Floating-point types are never used for money arithmetic. Fiat conversion is out of scope; the cashier enters the asset amount directly.
 
-Every `POST` request to `rgb-lightning-node` sends `Content-Type: application/json`, including empty `{}` bodies. Bearer tokens are stored locally using Android encrypted preferences and sent via the `Authorization: Bearer` header.
+Every payment record in Room stores its `network` (`DEMO`, `REGTEST`, `SIGNET`, `TESTNET`, `MAINNET`) so test receipts never mix with production totals.
 
-## QR configuration format
+| Profile | Default ticker | Expected BOLT11 prefix | Transport policy | Asset ID resolution |
+| --- | --- | --- | --- | --- |
+| `REGTEST` | `USDx` | `lnbcrt` | `https://`, or `http://` on `localhost` / LAN | Pinned ID or ticker lookup via `/listassets` |
+| `SIGNET` | `USDT` | `lntbs` | `https://` (`http://` on `localhost` only) | Pinned ID or ticker lookup |
+| `TESTNET` | `USDT` | `lntb` | `https://` (`http://` on `localhost` only) | Pinned ID or ticker lookup |
+| `MAINNET` | `USDT` | `lnbc` | `https://` mandatory + bearer token required | Explicit pinned `assetId` required (ticker-only lookup disabled to prevent spoofing) |
 
-Merchant settings can be loaded by scanning a JSON payload or an `xpos-config://` URI from the Settings screen:
+## Payment flow and HTTP contracts
+
+### Checkout sequence
+
+1. Preflight queries `GET /get_info` on the LSP (if configured), `GET /nodeinfo` and `POST /assetbalance` on `rgb-lightning-node`, connects the LSP peer via `POST /connectpeer` when needed, and reads `rgb_htlc_min_msat` plus `offchain_inbound`.
+2. For Lightning checkout, xPos calls `POST /lninvoice` with `amt_msat`, `expiry_sec`, `asset_id`, and `asset_amount`, then calls `POST /decodelninvoice` to verify that the returned `payment_hash`, `asset_id`, `asset_amount`, and BOLT11 network prefix match the request before rendering the QR code. When LSP bridge mode is enabled, xPos forwards the invoice to `POST /lightning_receive`.
+3. Lightning settlement is polled every 2 seconds via `POST /invoicestatus` (with `GET /listpayments` fallback matched by `payment_hash`). Only explicit `Succeeded` or `Settled` completes the sale; timeouts or unknown responses never assume success.
+4. For on-chain RGB fallback, xPos captures a baseline snapshot of existing transfer IDs with `POST /listtransfers`, creates the invoice with `POST /rgbinvoice` (`witness = false`), and polls `POST /refreshtransfers` plus `POST /listtransfers` every 5 seconds until a new transfer reaches `Settled` or `Failed`.
+5. On settlement, xPos writes the transaction to Room, plays an audio/haptic confirmation, and prints the receipt if auto-print is enabled.
+
+### Endpoint reference
+
+`rgb-lightning-node` routes:
+- `GET /nodeinfo` (`pubkey`, `num_usable_channels`, `rgb_htlc_min_msat`)
+- `POST /listassets` (`{"filter_asset_schemas": ["Nia", "Ifa"]}`)
+- `POST /assetbalance` (`{"asset_id": "..."}`)
+- `POST /connectpeer` (`{"peer_pubkey_and_addr": "pubkey@host:port"}`)
+- `POST /lninvoice` (`{"amt_msat": 3000, "expiry_sec": 300, "asset_id": "...", "asset_amount": 12500000}`)
+- `POST /decodelninvoice` (`{"invoice": "..."}`)
+- `POST /invoicestatus` (`{"invoice": "..."}`)
+- `GET /listpayments`
+- `POST /rgbinvoice` (`{"asset_id": "...", "amount": 12500000, "duration_seconds": 600, "min_confirmations": 1, "witness": false}`)
+- `POST /refreshtransfers` (`{"filter": [], "skip_sync": false}`)
+- `POST /listtransfers` (`{"asset_filter": {"type": "Id", "value": "..."}}`)
+
+LSP routes:
+- `GET /health`
+- `GET /get_info`
+- `POST /lightning_receive`
+
+Every `POST` request to `rgb-lightning-node` sets `Content-Type: application/json`, even when the request body is `{}`. When a node on mainnet rejects Lightning with HTTP 403, the UI surfaces the error and offers a one-tap switch to on-chain RGB.
+
+## Hardware abstraction (printers and scanners)
+
+Printer support sits behind the `ReceiptPrinter` interface and a shared 58mm receipt layout formatter (32 characters per line, maximum bitmap width 384 dots, configurable cut/tear-off behavior):
+- `SunmiPrinterDriver` binds asynchronously to `woyou.aidlservice.jiuiv5` via `InnerPrinterManager` on `Dispatchers.IO`, skips `cutPaper()` on cutter-less models such as the V2, and feeds 4 lines for manual tear-off.
+- `EscPosPrinterDriver` outputs standard ESC/POS byte streams over Bluetooth SPP or local printer ports for non-Sunmi Android POS terminals.
+- `NoOpPrinterDriver` keeps checkout working cleanly on standard Android devices without thermal hardware.
+
+`PrinterRegistry` detects available vendor services at startup and lets the merchant override the active driver in Settings. Receipts include merchant name, timestamp, amount and ticker, network/channel badge, truncated payment hash or transfer reference, and a compact verification QR code.
+
+QR configuration import checks for a vendor scanner service when present (such as `com.sunmi.sunmiqrcodescanner`) and falls back to `zxing-android-embedded` (Camera API1) on any Android camera without Google Play Services.
+
+## Configuration and security
+
+Merchant settings are locked behind a PIN prompt (initial default `1234`, changeable in Settings, stored as a salted SHA-256 digest). Endpoints and bearer tokens are stored in Android encrypted preferences with a guarded fallback for older Keystore quirks on Android 7.1.
+
+`network_security_config.xml` restricts cleartext `http://` traffic to `localhost`, `127.0.0.1`, and local development addresses; remote hosts must use `https://`.
+
+Settings can be provisioned in one scan using a JSON payload or an `xpos-config://` URI:
 
 ```json
 {
-  "merchantName": "Store Name",
-  "lspUrl": "https://lsp.example.com",
-  "lspToken": "optional-lsp-bearer-token",
-  "rlnUrl": "https://rln.example.com",
-  "rlnToken": "optional-rln-bearer-token",
-  "assetId": "rgb:...",
-  "ticker": "USDT",
-  "precision": 6,
-  "mode": "LIVE_UTEXO"
+  "merchantName": "xPos Store",
+  "network": "REGTEST",
+  "mode": "LIVE_NODE",
+  "rlnUrl": "http://127.0.0.1:3001",
+  "rlnToken": "",
+  "lspUrl": "http://127.0.0.1:8080",
+  "lspToken": "",
+  "useLspBridge": false,
+  "assetId": "",
+  "ticker": "USDx",
+  "precision": 6
 }
 ```
 
-Remote endpoints require `https://`. Plain `http://` is restricted by Android network security configuration to `localhost`, `127.0.0.1`, and local development addresses.
+## Local development workflow
 
-## Requirements
-
+Prerequisites on the development machine:
 - JDK 17
-- Android SDK with platform 34 (`compileSdk = 34`, `minSdk = 25`)
-- Sunmi V2 connected via USB with ADB debugging enabled, or an Android API 25+ emulator for UI checks without thermal printing
+- Android SDK with platform 34 and build-tools 35+
+- Docker and Docker Compose (for Phase 2 regtest)
+- An Android POS terminal (such as Sunmi V2) connected over USB with ADB debugging enabled, or an API 25+ emulator
 
-## Build and install
+Build, test, and install on the connected test device:
 
 ```bash
 git clone https://github.com/bc1edi/xpos.git
 cd xpos
+./gradlew testDebugUnitTest
 ./gradlew assembleDebug
 adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.xpos.sunmi/.MainActivity
+adb shell am start -n com.xpos.app/.MainActivity
 ```
 
-When testing against a local `regtest` node on your development machine, forward the RLN port over USB and set `rlnUrl` to `http://127.0.0.1:3001`:
+Forward the local regtest `rgb-lightning-node` port to the terminal over USB:
 
 ```bash
 adb reverse tcp:3001 tcp:3001
 ```
 
-## Tests
+## Verification plan
 
-```bash
-./gradlew testDebugUnitTest
-```
+Automated JVM tests (`./gradlew testDebugUnitTest`) cover:
+- `AssetAmountTest`: keypad parsing, arbitrary decimals (`0`, `2`, `6`), overflow guards, and display formatting.
+- `NetworkProfileTest`: BOLT11 prefix matching, mainnet HTTPS enforcement, and mainnet pinned `assetId` enforcement.
+- `RlnRestClientTest` and `LspRestClientTest`: `MockWebServer` serialization, mandatory JSON headers, HTTP 403/500 handling, and timeouts.
+- `LivePaymentGatewayTest`: baseline transfer snapshot isolation for on-chain RGB polling and invoice amount verification.
+- `ReceiptFormatterTest`: 32-column 58mm receipt wrapping and ESC/POS command output.
+- `QrConfigParserTest` and `PinHasherTest`: config payload validation and salted PIN checks.
 
-JVM unit tests run with JUnit 4, `kotlinx-coroutines-test`, and OkHttp `MockWebServer`. They cover USDT base-unit arithmetic, `rgb-lightning-node` and `utexo-lsp` HTTP parsing and error handling, on-chain transfer baseline watching, QR configuration parsing, and salted PIN hashing.
-
-## Status
-
-Architecture and specifications are defined; the Android Kotlin project implementation is in progress.
+On-device verification (run on the Sunmi V2 test terminal) checks printer driver auto-detection, portrait layout legibility at 720x1440, Demo checkout with audio/vibration and 58mm receipt output, history totals and reprint, PIN lock, camera QR config scan, and live `REGTEST` `USDx` settlement once Phase 2 is up.
